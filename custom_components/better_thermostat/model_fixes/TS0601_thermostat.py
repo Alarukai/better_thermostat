@@ -20,11 +20,22 @@ def fix_local_calibration(self, entity_id, offset):
 
 def fix_target_temperature_calibration(self, entity_id, temperature):
     """Adjust the target temperature for TS0601 thermostat devices."""
-    _cur_trv_temp = float(
-        self.hass.states.get(entity_id).attributes["current_temperature"]
-    )
+    # BUG-002 FIX: Prevent AttributeError when TRV becomes unavailable
+    # PROBLEM: Chained attribute access without null checks causes crash when
+    #          TRV becomes unavailable during calibration operation.
+    # WHY IT FAILED: get(entity_id) can return None, but code directly accesses
+    #                .attributes without checking if state object exists first.
+    # SOLUTION: Check state and attributes exist before accessing nested properties
+    state = self.hass.states.get(entity_id)
+    if not state or not state.attributes:
+        return temperature  # TRV unavailable, return temperature unchanged
+
+    _cur_trv_temp = state.attributes.get("current_temperature")
     if _cur_trv_temp is None:
         return temperature
+
+    # Convert to float after null check
+    _cur_trv_temp = float(_cur_trv_temp)
     if (
         round(temperature, 1) > round(_cur_trv_temp, 1)
         and temperature - _cur_trv_temp < 1.5

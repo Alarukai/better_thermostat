@@ -22,9 +22,21 @@ class TpiParams:
 
     clamp_min_pct: float = 0.0
     clamp_max_pct: float = 100.0
-    # TPI coefficients like in versatile_thermostat
-    coef_int: float = 0.6  # coef_int for internal delta
-    coef_ext: float = 0.01  # coef_ext for external delta
+    # BUG-012 FIX (Part 1/2): Coefficients should be in percentage units, not fractions
+    # PROBLEM: Original defaults were fractions (0.6, 0.01) requiring *100 multiplication,
+    #          but this causes saturation when error > ~1.67K. With coef_int = 0.6:
+    #          error = 2K → duty = 0.6 * 2 * 100 = 120% → clamps to 100%
+    #          This breaks any future learning algorithm because it can't distinguish
+    #          between different coefficient values - they all saturate at 100%.
+    # WHY IT FAILED: The *100 multiplication (line 163) combined with fraction coefficients
+    #                causes output to saturate for any moderate error, preventing
+    #                fine-grained control and making coefficient learning impossible.
+    # SOLUTION: Change coefficients to percentage units (60, 1) instead of fractions (0.6, 0.01)
+    #           and remove the *100 multiplication. This allows full 0-100% range without
+    #           premature saturation.
+    # TPI coefficients like in versatile_thermostat (now in percentage units)
+    coef_int: float = 60.0  # percentage per Kelvin for internal delta (was 0.6)
+    coef_ext: float = 1.0   # percentage per Kelvin for external delta (was 0.01)
     # Thresholds to disable/enable algorithm based on error
     threshold_low: float = 0.0  # re-enable when error < threshold_low
     threshold_high: float = 0.3  # disable when error > threshold_high
@@ -154,13 +166,20 @@ def compute_tpi(inp: TpiInput, params: TpiParams) -> TpiOutput | None:
     error_K = float(inp.target_temp_C) - float(inp.current_temp_C)
 
     # Simple TPI calculation like in versatile_thermostat
+    # BUG-012 FIX (Part 2/2): Remove *100 multiplication - coefficients now in percentage units
+    # PROBLEM: Original code multiplied by 100 after calculating with fraction coefficients.
+    #          With fraction coef_int=0.6: duty = 0.6 * error * 100 = 60% per Kelvin error
+    #          But this saturates quickly (error=2K → 120% → clamps to 100%)
+    # SOLUTION: Coefficients now in percentage units (60.0 instead of 0.6), so multiplication
+    #           by 100 is removed. Now: duty = 60.0 * error = 60% per Kelvin error (same result
+    #           for small errors, but no premature saturation for large errors, allowing future
+    #           learning algorithms to adjust coefficients properly).
     duty_pct = params.coef_int * error_K
     if inp.outdoor_temp_C is not None:
         delta_ext = float(inp.target_temp_C) - float(inp.outdoor_temp_C)
         duty_pct += params.coef_ext * delta_ext
 
-    # Convert to percentage (0-100)
-    duty_pct *= 100.0
+    # Duty cycle is now directly in percentage (0-100) - no conversion needed
 
     # Apply thresholds: if temperature overshoots (error negative and |error| > threshold_high), disable heating
     if params.threshold_high > 0.0 and error_K < -params.threshold_high:

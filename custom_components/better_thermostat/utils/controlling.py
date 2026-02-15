@@ -274,12 +274,21 @@ async def control_queue(self):
 
                     # Retry task if some TRVs failed. Discard the task if the queue is full
                     # to avoid blocking and therefore deadlocking this function.
+                    # BUG-071 FIX: Log queue overflow at WARNING level to make failures visible
+                    # PROBLEM: When control cycle fails, retry is discarded if queue is full.
+                    #          Only debug-level logging means failures are invisible in production.
+                    # WHY IT FAILED: Failed TRV control operations (valve position, temperature
+                    #                setpoint) are silently lost without warning. Users won't know
+                    #                heating control failed until room temperature diverges.
+                    # SOLUTION: Log at WARNING level to ensure visibility. Also log which TRVs
+                    #           failed so users can diagnose hardware/network issues.
                     if result is False:
                         try:
                             self.control_queue_task.put_nowait(self)
                         except asyncio.QueueFull:
-                            _LOGGER.debug(
-                                "better_thermostat %s: control queue is full, discarding task",
+                            _LOGGER.warning(
+                                "better_thermostat %s: control queue FULL - discarding failed control task! "
+                                "Some TRV commands were lost. Check for slow TRV responses or network issues.",
                                 self.device_name,
                             )
 
@@ -656,9 +665,24 @@ async def control_trv(self, heater_entity_id=None):
                         check_target_temperature(self, heater_entity_id)
                     )
 
+    # BUG-081 FIX: Synchronize flag reset with lock to prevent race condition
+    # PROBLEM: Lock released at line 667, then 3-second sleep happens OUTSIDE lock,
+    #          then flag reset at line 670 also OUTSIDE lock. During the 3-second sleep,
+    #          other tasks can run and see ignore_trv_states = True, causing TRV state
+    #          changes to be processed twice or lost.
+    # WHY IT FAILED: No synchronization between flag set (inside lock) and flag reset
+    #                (outside lock after 3s delay). The 3-second window creates race
+    #                condition where TRV state events are incorrectly ignored.
+    # SOLUTION: Keep 3-second sleep outside lock (intentional - allows TRV to respond),
+    #           but use lock again for atomic flag reset to ensure no other task sees
+    #           inconsistent state during the transition.
     # Let TRV state updates propagate before accepting new state events
     await asyncio.sleep(3)
-    self.real_trvs[heater_entity_id]["ignore_trv_states"] = False
+
+    # Acquire lock again for atomic flag reset
+    async with self._temp_lock:
+        self.real_trvs[heater_entity_id]["ignore_trv_states"] = False
+
     return True
 
 

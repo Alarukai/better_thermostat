@@ -116,7 +116,14 @@ async def window_queue(self):
                         await asyncio.sleep(self.window_delay_after)
                     # remap off on to true false
                     current_window_state = True
-                    if self.hass.states.get(self.window_id).state == STATE_OFF:
+                    # BUG-001 FIX: Prevent AttributeError when window sensor becomes unavailable
+                    # PROBLEM: After async sleep delays (lines 108, 116), the window sensor could
+                    #          become unavailable. Accessing .state on None raises AttributeError
+                    #          and crashes the entire window detection system.
+                    # SOLUTION: Check if state object exists before accessing its attributes.
+                    #           If sensor is unavailable, assume window is open (safe default).
+                    state_obj = self.hass.states.get(self.window_id)
+                    if state_obj is not None and state_obj.state == STATE_OFF:
                         current_window_state = False
                     # make sure the current state is the suggested change state to prevent a false positive:
                     if current_window_state == window_event_to_process:

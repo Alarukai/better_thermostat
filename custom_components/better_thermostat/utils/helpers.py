@@ -115,8 +115,18 @@ def normalize_hvac_mode(value: HVACMode | str) -> HVACMode | str:
     if isinstance(value, str):
         raw = value.strip()
         # Strip enum-like prefix if present
+        # BUG-004 FIX: Prevent IndexError on malformed enum strings
+        # PROBLEM: Accessing split()[1] without checking array length can crash
+        # WHY IT COULD FAIL: If config contains malformed string like "hvacmode."
+        #                    with trailing dot but no value, or encoding issues
+        # SOLUTION: Verify split produces at least 2 elements before accessing [1]
         if raw.lower().startswith("hvacmode."):
-            raw = raw.split(".", 1)[1]
+            parts = raw.split(".", 1)
+            if len(parts) > 1:
+                raw = parts[1]
+            else:
+                # Malformed enum string, keep as-is and let mapping handle it
+                raw = raw
         key = raw.lower()
         mapping = {
             "off": HVACMode.OFF,

@@ -151,7 +151,12 @@ async def maybe_set_sonoff_valve_percent(self, entity_id, percent: int) -> bool:
         wrote = False
 
         # If we have explicit opening, set it
-        if opening_candidates:
+        # BUG-003 FIX (Line 155): Add defensive array bounds check
+        # PROBLEM: Accessing index [0] without verifying list is non-empty can raise IndexError
+        # WHY IT COULD FAIL: Even though 'if opening_candidates:' checks for truthy value,
+        #                    defensive programming prevents future bugs if code is refactored
+        # SOLUTION: Explicit length check makes intent clear and prevents edge cases
+        if opening_candidates and len(opening_candidates) > 0:
             target_open = opening_candidates[0]
             await self.hass.services.async_call(
                 "number",
@@ -170,7 +175,8 @@ async def maybe_set_sonoff_valve_percent(self, entity_id, percent: int) -> bool:
             wrote = True
 
         # If we have explicit closing, set complement 100 - pct
-        if closing_candidates:
+        # BUG-003 FIX (Line 174): Add defensive array bounds check
+        if closing_candidates and len(closing_candidates) > 0:
             target_close = closing_candidates[0]
             comp = 100 - pct
             await self.hass.services.async_call(
@@ -190,7 +196,10 @@ async def maybe_set_sonoff_valve_percent(self, entity_id, percent: int) -> bool:
             wrote = True
 
         # Fallback: if neither explicit entity exists, try a generic candidate
-        if not wrote and generic_candidates:
+        # BUG-003 FIX (Line 198): Add defensive array bounds check after sort
+        # PROBLEM: After sort(), list could theoretically be empty in edge cases
+        # SOLUTION: Verify list has elements before accessing index [0]
+        if not wrote and generic_candidates and len(generic_candidates) > 0:
             # Prefer entities with 'valve' then 'position'
             generic_candidates.sort(
                 key=lambda x: ("valve" not in x, "position" not in x)
@@ -362,6 +371,18 @@ async def maybe_set_external_temperature(self, entity_id, temperature: float) ->
             )
             return False
         val = max(0.0, min(99.9, round(val, 1)))
+
+        # BUG-003 FIX (Line 366): Add defensive check even though line 346 checks this
+        # PROBLEM: Accessing list[0] without immediate bounds check risks IndexError
+        # WHY IT COULD FAIL: If code is refactored and line 346 check is removed or
+        #                    conditions change, this becomes a crash point
+        # SOLUTION: Defense-in-depth - verify list has elements right before access
+        if not target_entities or len(target_entities) == 0:
+            _LOGGER.warning(
+                "better_thermostat %s: TRVZB target_entities unexpectedly empty at line 366",
+                self.device_name,
+            )
+            return False
 
         target = target_entities[0]
         await self.hass.services.async_call(

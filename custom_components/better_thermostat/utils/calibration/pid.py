@@ -204,10 +204,19 @@ def compute_pid(
     st.last_abs_error = abs(delta_T)
 
     # Zeitdifferenz
-    dt = now - st.pid_last_time if st.pid_last_time > 0 else 0.0
-    # Fix dt handling: if dt <= 0 or dt < 1.0, treat as 1.0
-    if dt <= 0 or dt < 1.0:
-        dt = 1.0
+    # BUG-061 FIX: Don't force minimum dt to 1.0 second - breaks integration at fast rates
+    # PROBLEM: When controller runs faster than 1 second (e.g., every 0.1s), forcing
+    #          dt = 1.0 causes integral term to accumulate 10x faster than it should.
+    #          Real dt = 0.1s, but integrator adds: ki * error * 1.0 = 10x the correct value.
+    # WHY IT FAILED: Original code: "if dt < 1.0: dt = 1.0" meant fast controllers
+    #                (updating every 0.1s) would integrate as if 1 second passed,
+    #                causing massive overshoot and instability.
+    # SOLUTION: Only guard against dt <= 0 (same sample time or clock issue).
+    #           Use small default (0.1s) for first call, not 1.0s.
+    #           Allow any positive dt value for correct integration.
+    dt = now - st.pid_last_time if st.pid_last_time > 0 else 0.1
+    if dt <= 0:
+        dt = 0.1  # Guard against same timestamp or clock issues
 
     # Initialisiere lernende Gains (einmalig) mit übergebenen Params
     if st.pid_kp is None:

@@ -561,12 +561,22 @@ def compute_mpc(inp: MpcInput, params: MpcParams) -> MpcOutput | None:
     # We track the time-weighted average of the valve position since the last learning step.
     # This ensures that if the valve moved during the learning interval (e.g. due to manual changes
     # or frequent updates), we learn from the average power applied, not just the last value.
+    # BUG-047 FIX: Only update timestamp when actually integrated
+    # PROBLEM: If last_percent is None, time_integral doesn't accumulate BUT last_integration_ts
+    #          still updates to now. This creates mismatch: time_integral missing time periods
+    #          where last_percent was None, but dt calculation includes those periods.
+    # WHY IT FAILS: At line 300, u_avg_pct = u_integral / time_integral uses wrong ratio
+    #               because numerator and denominator cover different time spans.
+    # SOLUTION: Only update last_integration_ts when both integrals are actually updated
     if state.last_integration_ts > 0.0:
         dt_int = now - state.last_integration_ts
         if dt_int > 0 and state.last_percent is not None:
             state.u_integral += float(state.last_percent) * dt_int
             state.time_integral += dt_int
-    state.last_integration_ts = now
+            state.last_integration_ts = now  # Update timestamp only when integrated
+    else:
+        # First call: initialize timestamp (no integration yet)
+        state.last_integration_ts = now
 
     extra_debug: dict[str, Any] = {}
     name = inp.bt_name or "BT"
@@ -645,13 +655,35 @@ def compute_mpc(inp: MpcInput, params: MpcParams) -> MpcOutput | None:
             Q = max(1e-6, float(params.kalman_Q))  # process noise / sec
             R = max(1e-6, float(params.kalman_R))  # measurement noise
 
+            # BUG-046 FIX: Reset virtual temperature when setpoint changes
+            # PROBLEM: When user changes target temperature, virtual_temp from previous
+            #          setpoint is used in delta calculation (line 720: delta_t = target - virtual_temp)
+            #          This causes massive overshoot/undershoot because virtual_temp represents
+            #          the wrong control objective.
+            # WHY IT FAILS: Virtual temperature is a Kalman-filtered estimate that includes
+            #               heating/cooling predictions. When setpoint changes, these predictions
+            #               are for the WRONG target, leading to incorrect control decisions.
+            # SOLUTION: Detect setpoint changes and reset virtual_temp to sensor value,
+            #           reset Kalman filter covariance, effectively restarting the filter
+            target_changed = False
+            if inp.target_temp_C is not None and state.last_target_C is not None:
+                # Detect significant setpoint change (>= 0.05°C to avoid noise)
+                if abs(float(inp.target_temp_C) - float(state.last_target_C)) >= 0.05:
+                    target_changed = True
+                    _LOGGER.debug(
+                        "better_thermostat %s: MPC setpoint changed %.2f -> %.2f, resetting virtual temp",
+                        inp.bt_name or "BT",
+                        state.last_target_C,
+                        inp.target_temp_C,
+                    )
+
             # --- PREDICT step ---
-            if state.virtual_temp is None:
-                # First call: initialise from sensor
+            if state.virtual_temp is None or target_changed:
+                # First call OR setpoint changed: (re)initialise from sensor
                 state.virtual_temp = sensor_temp
                 state.virtual_temp_ts = now
-                state.kalman_P = R  # initial uncertainty = measurement noise
-                extra_debug["kalman_phase"] = "init"
+                state.kalman_P = R  # initial/reset uncertainty = measurement noise
+                extra_debug["kalman_phase"] = "init" if state.virtual_temp is None else "reset_setpoint"
             else:
                 dt_s = max(0.0, now - state.virtual_temp_ts)
                 if dt_s > 0.0 and state.last_percent is not None:
@@ -695,11 +727,26 @@ def compute_mpc(inp: MpcInput, params: MpcParams) -> MpcOutput | None:
 
             if sensor_changed:
                 P = state.kalman_P
-                # Kalman gain: K = P / (P + R)
-                K = P / (P + R)
+                # BUG-044 FIX: Prevent division by zero in Kalman gain calculation
+                # PROBLEM: If P + R becomes zero or extremely small due to floating-point
+                #          errors, division crashes or produces NaN/Inf
+                # WHY IT FAILS: Covariance P can approach zero, R is constant (0.04),
+                #               but numerical precision loss can make sum ~ 0
+                # SOLUTION: Guard denominator with minimum value (1e-12)
+                denom = max(P + R, 1e-12)
+                K = P / denom
+
+                # BUG-045 FIX: Prevent negative Kalman covariance
+                # PROBLEM: If K > 1.0 (possible when denom very small), then (1.0 - K)
+                #          becomes negative, making kalman_P negative
+                # WHY IT FAILS: Covariance MUST be non-negative by mathematical definition
+                # SOLUTION: Clamp K to [0, 1] and ensure result is non-negative
+                # Using Joseph form: P_new = (1 - K) * P would be better for numerical
+                # stability, but for now we clamp the result
+                K = min(K, 1.0)  # Ensure K <= 1.0
                 innovation = sensor_temp - float(state.virtual_temp)
                 state.virtual_temp = float(state.virtual_temp) + K * innovation
-                state.kalman_P = (1.0 - K) * P
+                state.kalman_P = max(0.0, (1.0 - K) * P)  # Ensure non-negative
 
                 extra_debug["kalman_K"] = _round_for_debug(K, 4)
                 extra_debug["kalman_innovation"] = _round_for_debug(innovation, 4)
@@ -840,12 +887,19 @@ def _compute_predictive_percent(
     - adaptation uses EMA but in physical units (°C/min)
     """
 
+    # BUG-013 FIX: Remove redundant assertions in production code
+    # PROBLEM: Assertions at lines 894-895 are redundant (defensive check at 891-892
+    #          already handles None case) and can be disabled with Python -O flag.
+    # WHY IT FAILED: Python's optimization flag (-O) disables all assert statements,
+    #                causing silent failures if optimization is enabled. The assertions
+    #                appear AFTER the defensive checks, making them completely useless.
+    # SOLUTION: Remove assertions. The defensive check at lines 891-892 already handles
+    #           the None case correctly by returning early with an error.
     # Defensive checks
     if inp.current_temp_C is None or inp.target_temp_C is None:
         return 0.0, {"error": "missing temps"}
 
-    assert inp.current_temp_C is not None
-    assert inp.target_temp_C is not None
+    # Assertions removed - defensive check above is sufficient
 
     current_temp_C = float(inp.current_temp_C)
     target_temp_C = float(inp.target_temp_C)
@@ -1127,7 +1181,16 @@ def _compute_predictive_percent(
 
                 if residual_ok:
                     # Use current gain estimate; avoid division.
-                    loss_candidate = (gain_est * u_last) - observed_rate_ss
+                    # BUG-049 FIX (Location 1/2): Prevent negative loss estimates
+                    # PROBLEM: If observed_rate_ss > (gain_est * u_last), then
+                    #          loss_candidate becomes negative, violating physical
+                    #          constraints (heat loss cannot be negative).
+                    # WHY IT FAILED: Negative loss means the room gains heat from
+                    #                environment, which is non-physical in heating context.
+                    #                This causes inverted control (heats when cooling needed).
+                    # SOLUTION: Clamp loss_candidate to be non-negative (>= 0) before
+                    #           applying parameter bounds.
+                    loss_candidate = max(0.0, (gain_est * u_last) - observed_rate_ss)
                     loss_candidate = min(
                         max(loss_candidate, params.mpc_loss_min), params.mpc_loss_max
                     )
@@ -1189,7 +1252,16 @@ def _compute_predictive_percent(
             ):
                 # We are warming, so gain*u > loss.
                 # Since u is small, loss must be very small.
-                loss_candidate = (gain_est * u_last) - observed_rate
+                # BUG-049 FIX (Location 2/2): Prevent negative loss estimates
+                # PROBLEM: Same as location 1 - if observed_rate > (gain_est * u_last),
+                #          loss_candidate becomes negative (non-physical).
+                # WHY IT FAILED: Room warming faster than model predicts shouldn't
+                #                produce negative heat loss. It indicates gain_est is
+                #                too low or there's external heat gain (solar, etc.).
+                # SOLUTION: Clamp to non-negative before applying parameter bounds.
+                #           This drives loss toward minimum, which is the correct
+                #           response to unexpected warming at low valve opening.
+                loss_candidate = max(0.0, (gain_est * u_last) - observed_rate)
                 loss_candidate = min(
                     max(loss_candidate, params.mpc_loss_min), params.mpc_loss_max
                 )
@@ -1211,8 +1283,19 @@ def _compute_predictive_percent(
                 and observed_rate > 0.001
             ):
                 # gain = (observed_rate + loss) / u
-                denom = max(u_last, 1e-3)
-                gain_candidate = (observed_rate + loss_est) / denom
+                # BUG-005 & BUG-048 FIX: Use correct denominator minimum and prevent negative gain
+                # PROBLEM: 1e-3 minimum is 50x too small, causing gain_candidate to always
+                #          clamp to max (e.g., (0.001 + 0.01) / 0.001 = 11.0 vs max of 0.2).
+                #          Also, u_last could theoretically be negative if corrupted.
+                # WHY IT FAILED: With 1e-3 denominator, typical values produce:
+                #                gain_candidate = (0.001 + 0.01) / 0.001 = 11.0
+                #                This is 55x larger than mpc_gain_max (0.2), so gain ALWAYS
+                #                clamps to max, completely defeating adaptive learning.
+                # SOLUTION: Use ident_min_u (0.05 from line 1009) as minimum denominator
+                #           and take absolute value to prevent negative gain values.
+                #           Also clamp numerator to prevent negative gain from negative rates.
+                denom = max(abs(u_last), ident_min_u)  # Use 0.05 instead of 1e-3
+                gain_candidate = max(0.0, (observed_rate + loss_est)) / denom
 
                 gain_candidate = min(
                     max(gain_candidate, params.mpc_gain_min), params.mpc_gain_max
@@ -1245,7 +1328,16 @@ def _compute_predictive_percent(
                     and abs(observed_rate_ss) <= 0.01
                 ):
                     denom = max(u_last, 0.05)
-                    gain_ss_candidate = (max(0.0, observed_rate_ss) + loss_est) / denom
+                    # BUG-006 FIX: Remove negative rate clipping to allow cooling detection
+                    # PROBLEM: max(0.0, observed_rate_ss) clips negative rates to zero during
+                    #          cooling, hiding the negative heat flow and breaking physics.
+                    # WHY IT FAILED: When cooling (observed_rate_ss = -0.01), the max(0.0, ...)
+                    #                clips it to 0, making: gain_ss = (0 + 0.01) / 0.05 = 0.2
+                    #                This hides the cooling dynamics and prevents MPC from
+                    #                learning during cool mode or heat loss periods.
+                    # SOLUTION: Remove max() clipping and clamp final result to prevent
+                    #           negative gain (which is non-physical).
+                    gain_ss_candidate = max(0.0, (observed_rate_ss + loss_est) / denom)
                     gain_ss_candidate = min(
                         max(gain_ss_candidate, params.mpc_gain_min), params.mpc_gain_max
                     )

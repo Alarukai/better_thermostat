@@ -27,11 +27,21 @@ def fix_target_temperature_calibration(self, entity_id, temperature):
     Ensures a minimum distance between the current TRV internal temperature
     and the requested setpoint to avoid oscillation.
     """
-    _cur_trv_temp = float(
-        self.hass.states.get(entity_id).attributes["current_temperature"]
-    )
+    # BUG-002 FIX: Prevent AttributeError when TRV becomes unavailable
+    # PROBLEM: If get(entity_id) returns None (TRV unavailable), accessing .attributes
+    #          crashes with AttributeError. The check on line 33 happens AFTER the crash.
+    # WHY IT FAILED: Chained attribute access (get().attributes[]) without null checks
+    # SOLUTION: Defensive programming - check state exists before accessing attributes
+    state = self.hass.states.get(entity_id)
+    if not state or not state.attributes:
+        return temperature  # TRV unavailable, return temperature unchanged
+
+    _cur_trv_temp = state.attributes.get("current_temperature")
     if _cur_trv_temp is None:
         return temperature
+
+    # Convert to float after null check
+    _cur_trv_temp = float(_cur_trv_temp)
     if (
         round(temperature, 1) > round(_cur_trv_temp, 1)
         and temperature - _cur_trv_temp < 1.5

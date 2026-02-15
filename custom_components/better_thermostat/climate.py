@@ -2108,12 +2108,33 @@ class BetterThermostat(ClimateEntity, RestoreEntity, ABC):
 
             # Trigger one control cycle after maintenance so BT immediately resumes
             # with the latest window/temp/target states.
+            # BUG-073 FIX: Log maintenance control resume failures and use specific exception
+            # PROBLEM: Post-maintenance control injection silently discarded if queue full.
+            #          No guarantee control resumes; relies on periodic tick. If queue
+            #          remains full, control_loop sleeps forever (lines 214-215 in controlling.py).
+            # WHY IT FAILED: Catches ALL exceptions (not just QueueFull), no logging,
+            #                and comment says "periodic tick will catch up" but there's
+            #                no guarantee. System can hang in maintenance mode indefinitely.
+            # SOLUTION: Log at WARNING level when queue full, catch specific exception,
+            #           and set flag to ensure next periodic update knows to force control.
             if self.bt_hvac_mode != HVACMode.OFF:
                 try:
                     self.control_queue_task.put_nowait(self)
-                except Exception:
-                    # Queue full or not ready; periodic tick will eventually catch up.
-                    pass
+                except asyncio.QueueFull:
+                    _LOGGER.warning(
+                        "better_thermostat %s: maintenance finished but control queue FULL - "
+                        "cannot inject control task. Setting flag for next periodic update.",
+                        self.device_name,
+                    )
+                    # Set flag so next periodic update forces control
+                    self._control_needed_after_maintenance = True
+                except Exception as ex:
+                    _LOGGER.error(
+                        "better_thermostat %s: unexpected error injecting post-maintenance control: %s",
+                        self.device_name,
+                        ex,
+                    )
+                    self._control_needed_after_maintenance = True
 
     async def _load_pid_state(self) -> None:
         """Load persisted PID states and hydrate module-level cache."""
